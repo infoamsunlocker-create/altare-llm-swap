@@ -179,7 +179,7 @@ function fitChatMessages(messages, ctxSize, maxTokens) {
   return items;
 }
 
-function handleChat(body) {
+function handleChat(body, streamRes) {
   const wanted = resolveModel(body.model);
   return serialize(async () => {
     const loaded = await ensureLoaded(wanted);
@@ -195,13 +195,69 @@ function handleChat(body) {
     const trimmed = fitted.length + 1 < messages.length;
     loaded.session.setChatHistory(fitted);
     const t0 = Date.now();
-    const content = await loaded.session.prompt(last.text, {
-      maxTokens,
-      temperature: typeof body.temperature === "number" ? body.temperature : 0.7,
-    });
-    console.log(
-      `[chat] ${wanted} generated in ${Date.now() - t0}ms` + (trimmed ? ` (context trimmed from ${messages.length} to ${fitted.length + 1} msgs)` : "")
-    );
+    const temperature = typeof body.temperature === "number" ? body.temperature : 0.7;
+    const meta = trimmed ? ` (context trimmed from ${messages.length} to ${fitted.length + 1} msgs)` : "";
+
+    if (streamRes) {
+      const id = "chatcmpl-" + Date.now();
+      const created = Math.floor(Date.now() / 1000);
+      const write = (s) => {
+        try {
+          streamRes.write(s);
+        } catch {}
+      };
+      streamRes.writeHead(200, {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache",
+        connection: "keep-alive",
+      });
+      const chunk = (delta, finish = null) =>
+        write(
+          `data: ${JSON.stringify({
+            id,
+            object: "chat.completion.chunk",
+            created,
+            model: wanted,
+            choices: [{ index: 0, delta, finish_reason: finish }],
+          })}\n\n`
+        );
+      chunk({ role: "assistant", content: "" });
+      try {
+        const content = await loaded.session.prompt(last.text, {
+          maxTokens,
+          temperature,
+          onTextChunk: (text) => chunk({ content: text }),
+        });
+        chunk({}, "stop");
+        write(
+          `data: ${JSON.stringify({
+            id,
+            object: "chat.completion.chunk",
+            created,
+            model: wanted,
+            choices: [],
+            usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+          })}\n\n`
+        );
+        write("data: [DONE]\n\n");
+        try {
+          streamRes.end();
+        } catch {}
+        console.log(`[chat] ${wanted} streamed in ${Date.now() - t0}ms (${String(content ?? "").length} chars)${meta}`);
+        return { model: wanted, content };
+      } catch (err) {
+        console.error(`[chat] ${wanted} stream error:`, err);
+        write(`data: ${JSON.stringify({ error: { message: String(err && err.message ? err.message : err) } })}\n\n`);
+        write("data: [DONE]\n\n");
+        try {
+          streamRes.end();
+        } catch {}
+        return { model: wanted, content: "" };
+      }
+    }
+
+    const content = await loaded.session.prompt(last.text, { maxTokens, temperature });
+    console.log(`[chat] ${wanted} generated in ${Date.now() - t0}ms (${String(content ?? "").length} chars)${meta}`);
     return { model: wanted, content };
   });
 }
@@ -237,6 +293,15 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === "POST" && url === "/v1/chat/completions") {
       const body = JSON.parse(await readBody(req));
+      const msgs = Array.isArray(body.messages) ? body.messages : [];
+      const sysChars = msgs.filter((m) => m.role === "system").reduce((s, m) => s + String(m.content ?? "").length, 0);
+      console.log(
+        `[req] model=${body.model} msgs=${msgs.length} sysChars=${sysChars} stream=${!!body.stream} max_tokens=${body.max_tokens ?? "-"} tools=${Array.isArray(body.tools) ? body.tools.length : 0}`
+      );
+      if (body.stream) {
+        await handleChat(body, res);
+        return;
+      }
       const { model, content } = await handleChat(body);
       return send(res, 200, {
         id: "chatcmpl-" + Date.now(),
