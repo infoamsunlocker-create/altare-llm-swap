@@ -13,6 +13,9 @@ import { getLlama, LlamaChatSession } from "node-llama-cpp";
 
 const PORT = Number(process.env.PORT || 3000);
 const CTX_SIZE = Number(process.env.CTX_SIZE || 4096);
+// CPU quota on small containers is much lower than the host core count, so
+// never let llama.cpp spawn a thread per host core (it oversubscribes badly).
+const THREADS = Math.max(1, Number(process.env.THREADS || 2));
 const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), "models");
 
 const MODELS = {
@@ -55,7 +58,15 @@ function resolveModel(name) {
   throw err;
 }
 
-async function download(name) {
+const downloading = new Map();
+function download(name) {
+  if (downloading.has(name)) return downloading.get(name);
+  const p = doDownload(name).finally(() => downloading.delete(name));
+  downloading.set(name, p);
+  return p;
+}
+
+async function doDownload(name) {
   const m = MODELS[name];
   const dest = path.join(DATA_DIR, m.file);
   try {
@@ -86,11 +97,11 @@ async function ensureLoaded(name) {
     console.log(`[swap] ${old.name} unloaded`);
   }
 
-  llama ??= await getLlama();
+  llama ??= await getLlama({ maxThreads: THREADS });
   const modelPath = await download(name);
   console.log(`[swap] loading ${name}`);
   const model = await llama.loadModel({ modelPath });
-  const context = await model.createContext({ contextSize: CTX_SIZE });
+  const context = await model.createContext({ contextSize: CTX_SIZE, threads: THREADS });
   const session = new LlamaChatSession({
     contextSequence: context.getSequence(),
     systemPrompt: "You are a helpful assistant.",
@@ -117,10 +128,12 @@ function handleChat(body) {
     }
     const last = messages[messages.length - 1];
     loaded.session.setChatHistory(messages.slice(0, -1).map(toHistoryItem));
+    const t0 = Date.now();
     const content = await loaded.session.prompt(String(last.content ?? ""), {
-      maxTokens: Number(body.max_tokens || 512),
+      maxTokens: Math.min(Number(body.max_tokens || 512), 1024),
       temperature: typeof body.temperature === "number" ? body.temperature : 0.7,
     });
+    console.log(`[chat] ${wanted} generated in ${Date.now() - t0}ms`);
     return { model: wanted, content };
   });
 }
@@ -179,7 +192,21 @@ server.listen(PORT, "0.0.0.0", () => {
   if (warm) {
     try {
       const name = resolveModel(warm);
-      serialize(() => ensureLoaded(name)).catch((e) => console.error("[warmup]", e));
+      serialize(() => ensureLoaded(name))
+        .then(async () => {
+          // Prefetch the other GGUFs so later model swaps only need a few seconds
+          // to load instead of a multi-minute download inside a request.
+          for (const other of Object.keys(MODELS)) {
+            if (other === name) continue;
+            try {
+              await download(other);
+            } catch (e) {
+              console.error(`[prefetch] ${other}`, e.message);
+            }
+          }
+          console.log("[prefetch] all models cached");
+        })
+        .catch((e) => console.error("[warmup]", e));
     } catch (e) {
       console.error("[warmup]", e.message);
     }
