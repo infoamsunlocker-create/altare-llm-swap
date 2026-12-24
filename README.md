@@ -74,3 +74,12 @@ Use it from any OpenAI SDK: `baseURL = "https://YOUR-APP.go.altare.global/v1"`,
   `max_tokens` roughly <= 500-600 per request.
 - Altare build queue can take several minutes on the Free plan; if a deploy
   sits at "Waiting for the build to start…", it is queued, not failed.
+
+## Context / long prompts
+
+The server auto-fits prompts into the context window before generating:
+it drops the oldest non-system turns, truncates oversized system prompts
+(head+tail kept) and shrinks the largest remaining message if needed.
+So agent clients with big system prompts + long history still get a reply
+instead of "Failed to compress chat history". Keep `CTX_SIZE=4096` (needs
+~0.2-0.5 GiB extra RAM per model; fits in 4 GiB).

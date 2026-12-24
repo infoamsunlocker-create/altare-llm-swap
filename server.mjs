@@ -116,6 +116,51 @@ function toHistoryItem(m) {
   return { type, text: String(m.content ?? "") };
 }
 
+function estimateTokens(text) {
+  return Math.ceil(String(text).length / 4) + 6; // ~4 chars per token, + per-message overhead
+}
+
+// Agent/chat clients often send a huge system prompt + long history (bigger
+// than our context). node-llama-cpp throws "Failed to compress chat history"
+// when the system message alone doesn't fit, so fit it ourselves:
+//   1) drop the oldest non-system turns, keeping system prompts + the last turn
+//   2) truncate oversized system prompts (keep head + tail)
+//   3) shrink the largest remaining item if still too big
+function fitChatMessages(messages, ctxSize, maxTokens) {
+  const budget = Math.max(512, ctxSize - Math.min(maxTokens, Math.floor(ctxSize / 2)) - 96);
+  const items = messages.map(toHistoryItem);
+  const total = () => items.reduce((sum, it) => sum + estimateTokens(it.text), 0);
+  const shrink = (it, keepChars) => {
+    const keep = Math.max(400, Math.floor(keepChars));
+    const head = Math.floor(keep * 0.65);
+    const tail = keep - head;
+    it.text = it.text.slice(0, head) + "\n\n[... truncated to fit context ...]\n\n" + (tail > 0 ? it.text.slice(-tail) : "");
+  };
+
+  while (total() > budget) {
+    const i = items.findIndex((it, idx) => it.type !== "system" && idx < items.length - 1);
+    if (i < 0) break;
+    items.splice(i, 1);
+  }
+
+  if (total() > budget) {
+    for (const it of items) {
+      if (it.type === "system" && estimateTokens(it.text) > budget / 2) {
+        shrink(it, Math.floor(budget * 0.45) * 4);
+      }
+    }
+  }
+
+  while (total() > budget) {
+    let largest = items[0];
+    for (const it of items) if (it.text.length > largest.text.length) largest = it;
+    if (!largest || largest.text.length <= 400) break;
+    shrink(largest, largest.text.length * 0.55);
+  }
+
+  return items;
+}
+
 function handleChat(body) {
   const wanted = resolveModel(body.model);
   return serialize(async () => {
@@ -126,14 +171,19 @@ function handleChat(body) {
       err.status = 400;
       throw err;
     }
-    const last = messages[messages.length - 1];
-    loaded.session.setChatHistory(messages.slice(0, -1).map(toHistoryItem));
+    const maxTokens = Math.min(Number(body.max_tokens || 512) || 512, 1024);
+    const fitted = fitChatMessages(messages, CTX_SIZE, maxTokens);
+    const last = fitted.pop(); // final user turn becomes the prompt text
+    const trimmed = fitted.length + 1 < messages.length;
+    loaded.session.setChatHistory(fitted);
     const t0 = Date.now();
-    const content = await loaded.session.prompt(String(last.content ?? ""), {
-      maxTokens: Math.min(Number(body.max_tokens || 512), 1024),
+    const content = await loaded.session.prompt(last.text, {
+      maxTokens,
       temperature: typeof body.temperature === "number" ? body.temperature : 0.7,
     });
-    console.log(`[chat] ${wanted} generated in ${Date.now() - t0}ms`);
+    console.log(
+      `[chat] ${wanted} generated in ${Date.now() - t0}ms` + (trimmed ? ` (context trimmed from ${messages.length} to ${fitted.length + 1} msgs)` : "")
+    );
     return { model: wanted, content };
   });
 }
