@@ -1,0 +1,14 @@
+{
+  "name": "altare-llm-swap",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node --expose-gc server.mjs"
+  },
+  "dependencies": {
+    "node-llama-cpp": "^3.22.5"
+  }
+}

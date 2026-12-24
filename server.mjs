@@ -1,0 +1,187 @@
+// One-at-a-time LLM server (OpenAI-compatible) for Altare free tier.
+// Models: "qwen" = Qwen2.5-Coder-3B-Instruct-abliterated (Q4_K_M)
+//         "dolphin" = Dolphin 3.0 Llama 3.2 3B (Q4_K_M)
+//         "deepseek" = DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic (Q3_K_M, 2.32 GB)
+// Only ONE model is loaded in RAM at any time. Requesting the other model
+// unloads the current one first, then loads the requested one (~5s swap).
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { getLlama, LlamaChatSession } from "node-llama-cpp";
+
+const PORT = Number(process.env.PORT || 3000);
+const CTX_SIZE = Number(process.env.CTX_SIZE || 4096);
+const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), "models");
+
+const MODELS = {
+  qwen: {
+    file: "Qwen2.5-Coder-3B-Instruct-abliterated-Q4_K_M.gguf",
+    url: "https://huggingface.co/bartowski/Qwen2.5-Coder-3B-Instruct-abliterated-GGUF/resolve/main/Qwen2.5-Coder-3B-Instruct-abliterated-Q4_K_M.gguf",
+  },
+  dolphin: {
+    file: "Dolphin3.0-Llama3.2-3B-Q4_K_M.gguf",
+    url: "https://huggingface.co/bartowski/Dolphin3.0-Llama3.2-3B-GGUF/resolve/main/Dolphin3.0-Llama3.2-3B-Q4_K_M.gguf",
+  },
+  deepseek: {
+    file: "DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic.Q3_K_M.gguf",
+    url: "https://huggingface.co/pengsonal/DeepSeek-V4-All-Devices-GGUF/resolve/main/DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic.Q3_K_M.gguf",
+  },
+};
+
+let llama = null;
+let current = null; // { name, model, context, session }
+
+// One queue for everything: swaps and generations never overlap.
+let chain = Promise.resolve();
+function serialize(fn) {
+  const run = chain.then(fn, fn);
+  chain = run.then(
+    () => {},
+    () => {}
+  );
+  return run;
+}
+
+function resolveModel(name) {
+  if (!name) return "qwen";
+  const n = String(name).toLowerCase();
+  if (n.includes("dolphin")) return "dolphin";
+  if (n.includes("deepseek")) return "deepseek"; // check before qwen: filename contains "Qwen3.5"
+  if (n.includes("qwen")) return "qwen";
+  const err = new Error(`unknown model "${name}" - use "qwen" or "dolphin"`);
+  err.status = 400;
+  throw err;
+}
+
+async function download(name) {
+  const m = MODELS[name];
+  const dest = path.join(DATA_DIR, m.file);
+  try {
+    if (fs.statSync(dest).size > 1_000_000_000) return dest;
+  } catch {}
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  console.log(`[download] ${name} -> ${dest}`);
+  const res = await fetch(m.url);
+  if (!res.ok || !res.body) throw new Error(`download failed: HTTP ${res.status}`);
+  const tmp = dest + ".part";
+  await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(tmp));
+  fs.renameSync(tmp, dest);
+  console.log(`[download] ${name} done (${(fs.statSync(dest).size / 1e9).toFixed(2)} GB)`);
+  return dest;
+}
+
+async function ensureLoaded(name) {
+  if (current?.name === name) return current;
+
+  if (current) {
+    const old = current;
+    current = null;
+    console.log(`[swap] unloading ${old.name}`);
+    old.session.dispose();
+    await old.context.dispose();
+    await old.model.dispose();
+    if (typeof global.gc === "function") global.gc();
+    console.log(`[swap] ${old.name} unloaded`);
+  }
+
+  llama ??= await getLlama();
+  const modelPath = await download(name);
+  console.log(`[swap] loading ${name}`);
+  const model = await llama.loadModel({ modelPath });
+  const context = await model.createContext({ contextSize: CTX_SIZE });
+  const session = new LlamaChatSession({
+    contextSequence: context.getSequence(),
+    systemPrompt: "You are a helpful assistant.",
+  });
+  current = { name, model, context, session };
+  console.log(`[swap] ${name} ready (ctx=${CTX_SIZE})`);
+  return current;
+}
+
+function toHistoryItem(m) {
+  const type = m.role === "assistant" ? "model" : m.role === "system" ? "system" : "user";
+  return { type, text: String(m.content ?? "") };
+}
+
+function handleChat(body) {
+  const wanted = resolveModel(body.model);
+  return serialize(async () => {
+    const loaded = await ensureLoaded(wanted);
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    if (messages.length === 0) {
+      const err = new Error("messages is required");
+      err.status = 400;
+      throw err;
+    }
+    const last = messages[messages.length - 1];
+    loaded.session.setChatHistory(messages.slice(0, -1).map(toHistoryItem));
+    const content = await loaded.session.prompt(String(last.content ?? ""), {
+      maxTokens: Number(body.max_tokens || 512),
+      temperature: typeof body.temperature === "number" ? body.temperature : 0.7,
+    });
+    return { model: wanted, content };
+  });
+}
+
+function send(res, status, obj) {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(obj));
+}
+
+function readBody(req, limit = 1_000_000) {
+  return new Promise((resolve, reject) => {
+    let data = "";
+    req.on("data", (c) => {
+      data += c;
+      if (data.length > limit) reject(new Error("body too large"));
+    });
+    req.on("end", () => resolve(data));
+    req.on("error", reject);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = (req.url || "").split("?")[0];
+    if (req.method === "GET" && (url === "/health" || url === "/")) {
+      return send(res, 200, { ok: true, loaded: current?.name ?? null });
+    }
+    if (req.method === "GET" && url === "/v1/models") {
+      return send(res, 200, {
+        object: "list",
+        data: Object.keys(MODELS).map((id) => ({ id, object: "model", owned_by: "local" })),
+      });
+    }
+    if (req.method === "POST" && url === "/v1/chat/completions") {
+      const body = JSON.parse(await readBody(req));
+      const { model, content } = await handleChat(body);
+      return send(res, 200, {
+        id: "chatcmpl-" + Date.now(),
+        object: "chat.completion",
+        created: Math.floor(Date.now() / 1000),
+        model,
+        choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      });
+    }
+    return send(res, 404, { error: "not found" });
+  } catch (err) {
+    console.error(err);
+    return send(res, err.status || 500, { error: { message: String(err && err.message ? err.message : err) } });
+  }
+});
+
+server.listen(PORT, "0.0.0.0", () => {
+  console.log(`listening on 0.0.0.0:${PORT} (models dir: ${DATA_DIR})`);
+  const warm = process.env.WARM_MODEL;
+  if (warm) {
+    try {
+      const name = resolveModel(warm);
+      serialize(() => ensureLoaded(name)).catch((e) => console.error("[warmup]", e));
+    } catch (e) {
+      console.error("[warmup]", e.message);
+    }
+  }
+});
