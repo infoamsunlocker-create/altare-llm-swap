@@ -6,8 +6,10 @@ Altare Free app (4 GiB RAM, CPU only) and keeps only **one loaded at a time**:
 - `qwen` -> Qwen2.5-Coder-3B-Instruct-abliterated (Q4_K_M, ~1.93 GB) - best for code
 - `dolphin` -> Dolphin 3.0 Llama 3.2 3B (Q4_K_M, ~2.02 GB) - uncensored general chat
 - `deepseek` -> DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic (Q3_K_M, ~2.32 GB) -
-  4B Qwen3.5 distill; **thinking model** - give it `max_tokens` >= 400 or the reply
-  can come back empty (the budget was spent on its thinking phase)
+  4B Qwen3.5 distill. It is a thinking model by default; the server loads it with
+  `JinjaTemplateChatWrapper({ reasoning: false })` so `enable_thinking=false` and
+  answers come back directly (thinking used to eat small `max_tokens` and return
+  empty content).
 
 Requesting a different `model` unloads the current one, frees its RAM, then loads
 the requested one (~5-10s swap when the file is already on disk).
@@ -23,7 +25,7 @@ the requested one (~5-10s swap when the file is already on disk).
    - Health check path: `/health`
    - Region: nearest to you, Size: Free (4 GiB / 125% CPU / 15 GiB)
 4. Environment variables (Deployments -> Settings):
-   - `CTX_SIZE=2048` (raise to 4096 if you have headroom; 2048 is safe on 4 GiB)
+   - `CTX_SIZE=4096` (qwen ~2.1 GiB, dolphin/deepseek ~2.5-2.9 GiB with this context)
    - `WARM_MODEL=qwen` (downloads + loads qwen right after boot, then prefetches
      the other two GGUFs in the background - so no request has to sit through a
      2 GB download that would exceed Altare's ~125s gateway timeout)
@@ -45,10 +47,10 @@ curl -s https://YOUR-APP.go.altare.global/v1/chat/completions \
 ```
 
 ```bash
-# deepseek thinks first: give it max_tokens >= 400
+# deepseek (thinking is disabled server-side; answers directly)
 curl -s https://YOUR-APP.go.altare.global/v1/chat/completions \
   -H "content-type: application/json" \
-  -d '{"model":"deepseek","messages":[{"role":"user","content":"What is 2+2?"}],"max_tokens":480}'
+  -d '{"model":"deepseek","messages":[{"role":"user","content":"What is 2+2?"}],"max_tokens":60}'
 ```
 
 Use it from any OpenAI SDK: `baseURL = "https://YOUR-APP.go.altare.global/v1"`,
@@ -58,18 +60,17 @@ Use it from any OpenAI SDK: `baseURL = "https://YOUR-APP.go.altare.global/v1"`,
 
 - qwen, short reply: ~3s; 200-token coding answer: ~21s (incl. swap)
 - dolphin swap + short reply: ~9s
-- deepseek: ~23s for a thinking answer (480 max_tokens)
+- deepseek: short answer ~12s incl. swap; 9k-char system prompt + answer ~65s
+  (most of that is prompt prefill)
 - Swap cost ~5-10s (unload previous, load next from disk)
 
 ## Notes
 
 - `GET /health` -> `{ ok, loaded }`; `GET /v1/models` lists all model ids.
 - Swaps and generations are queued, so concurrent requests are safe.
-- **Redeploys wipe the app's files** - after each deploy the GGUFs re-download.
-  With `WARM_MODEL` set this happens in the background right after boot
-  (~5 min for all three); the app is up and `/health` answers meanwhile.
-  For persistent storage use a Docker App with data folder `/data` and
-  `DATA_DIR=/data`.
+- The GGUFs in `/home/container/models` survived redeploys in testing; if the
+  disk is ever wiped, `WARM_MODEL` makes the app re-download them in the
+  background right after boot (~5 min for all three) while `/health` answers.
 - Altare's gateway times out requests at ~125s. At this CPU speed keep
   `max_tokens` roughly <= 500-600 per request.
 - Altare build queue can take several minutes on the Free plan; if a deploy
