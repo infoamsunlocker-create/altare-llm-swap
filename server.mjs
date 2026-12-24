@@ -16,6 +16,10 @@ const CTX_SIZE = Number(process.env.CTX_SIZE || 4096);
 // CPU quota on small containers is much lower than the host core count, so
 // never let llama.cpp spawn a thread per host core (it oversubscribes badly).
 const THREADS = Math.max(1, Number(process.env.THREADS || 2));
+// deepseek is a thinking model. Default: thinking off (fast, answers directly).
+// Set ENABLE_THINKING=1 to turn the <think> phase back on (slower; needs a
+// larger max_tokens budget or the answer can come back empty).
+const THINKING = /^(1|true|yes|on)$/i.test(String(process.env.ENABLE_THINKING ?? process.env.DEEPSEEK_THINKING ?? "0"));
 const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), "models");
 
 const MODELS = {
@@ -103,19 +107,18 @@ async function ensureLoaded(name) {
   const model = await llama.loadModel({ modelPath });
   const context = await model.createContext({ contextSize: CTX_SIZE, threads: THREADS });
 
-  // deepseek is a thinking model: unless the template renders enable_thinking=false,
-  // small token budgets are eaten by the thinking phase and the answer comes back empty.
-  // Force reasoning off via the same Jinja chat template stored in the GGUF.
+  // deepseek is a thinking model. Load it with the Jinja chat template from the
+  // GGUF and pass enable_thinking according to the ENABLE_THINKING env switch.
   let chatWrapper;
   if (name === "deepseek") {
     try {
       const template = model.fileInfo?.metadata?.tokenizer?.chat_template;
       if (typeof template === "string") {
-        chatWrapper = new JinjaTemplateChatWrapper({ template, reasoning: false });
-        console.log(`[swap] ${name}: thinking disabled (enable_thinking=false)`);
+        chatWrapper = new JinjaTemplateChatWrapper({ template, reasoning: THINKING });
+        console.log(`[swap] ${name}: enable_thinking=${THINKING}`);
       }
     } catch (e) {
-      console.error(`[swap] ${name}: could not disable thinking:`, e.message);
+      console.error(`[swap] ${name}: could not configure thinking:`, e.message);
     }
   }
 
@@ -206,7 +209,8 @@ function handleChat(body, streamRes) {
       err.status = 400;
       throw err;
     }
-    const maxTokens = Math.min(Number(body.max_tokens || 512) || 512, 1024);
+    const defaultMaxTokens = THINKING && wanted === "deepseek" ? 1024 : 512;
+    const maxTokens = Math.min(Number(body.max_tokens || defaultMaxTokens) || defaultMaxTokens, 1024);
     const fitted = fitChatMessages(messages, CTX_SIZE, maxTokens);
     const last = fitted.pop(); // final user turn becomes the prompt text
     const trimmed = fitted.length + 1 < messages.length;
