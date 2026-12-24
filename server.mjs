@@ -129,9 +129,23 @@ async function ensureLoaded(name) {
   return current;
 }
 
+function contentToText(c) {
+  if (typeof c === "string") return c;
+  if (Array.isArray(c)) return c.map((p) => (typeof p === "string" ? p : (p && p.text) ?? "")).join("\n");
+  if (c == null) return "";
+  return String(c);
+}
+
+// Internal, text-normalised history item used by fitChatMessages().
 function toHistoryItem(m) {
   const type = m.role === "assistant" ? "model" : m.role === "system" ? "system" : "user";
-  return { type, text: String(m.content ?? "") };
+  return { type, text: contentToText(m.content) };
+}
+
+// node-llama-cpp ChatHistoryItem: "model" items need `response: [...]`, not `text`.
+function toChatHistoryItem(it) {
+  if (it.type === "model") return { type: "model", response: [it.text] };
+  return { type: it.type, text: it.text };
 }
 
 function estimateTokens(text) {
@@ -193,7 +207,7 @@ function handleChat(body, streamRes) {
     const fitted = fitChatMessages(messages, CTX_SIZE, maxTokens);
     const last = fitted.pop(); // final user turn becomes the prompt text
     const trimmed = fitted.length + 1 < messages.length;
-    loaded.session.setChatHistory(fitted);
+    loaded.session.setChatHistory(fitted.map(toChatHistoryItem));
     const t0 = Date.now();
     const temperature = typeof body.temperature === "number" ? body.temperature : 0.7;
     const meta = trimmed ? ` (context trimmed from ${messages.length} to ${fitted.length + 1} msgs)` : "";
