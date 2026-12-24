@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { getLlama, LlamaChatSession } from "node-llama-cpp";
+import { getLlama, LlamaChatSession, JinjaTemplateChatWrapper } from "node-llama-cpp";
 
 const PORT = Number(process.env.PORT || 3000);
 const CTX_SIZE = Number(process.env.CTX_SIZE || 4096);
@@ -102,9 +102,27 @@ async function ensureLoaded(name) {
   console.log(`[swap] loading ${name}`);
   const model = await llama.loadModel({ modelPath });
   const context = await model.createContext({ contextSize: CTX_SIZE, threads: THREADS });
+
+  // deepseek is a thinking model: unless the template renders enable_thinking=false,
+  // small token budgets are eaten by the thinking phase and the answer comes back empty.
+  // Force reasoning off via the same Jinja chat template stored in the GGUF.
+  let chatWrapper;
+  if (name === "deepseek") {
+    try {
+      const template = model.fileInfo?.metadata?.tokenizer?.chat_template;
+      if (typeof template === "string") {
+        chatWrapper = new JinjaTemplateChatWrapper({ template, reasoning: false });
+        console.log(`[swap] ${name}: thinking disabled (enable_thinking=false)`);
+      }
+    } catch (e) {
+      console.error(`[swap] ${name}: could not disable thinking:`, e.message);
+    }
+  }
+
   const session = new LlamaChatSession({
     contextSequence: context.getSequence(),
     systemPrompt: "You are a helpful assistant.",
+    ...(chatWrapper ? { chatWrapper } : {}),
   });
   current = { name, model, context, session };
   console.log(`[swap] ${name} ready (ctx=${CTX_SIZE})`);
