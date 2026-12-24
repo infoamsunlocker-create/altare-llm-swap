@@ -159,7 +159,10 @@ function estimateTokens(text) {
 //   2) truncate oversized system prompts (keep head + tail)
 //   3) shrink the largest remaining item if still too big
 function fitChatMessages(messages, ctxSize, maxTokens) {
-  const budget = Math.max(512, ctxSize - Math.min(maxTokens, Math.floor(ctxSize / 2)) - 96);
+  let budget = Math.max(512, ctxSize - Math.min(maxTokens, Math.floor(ctxSize / 2)) - 96);
+  // Optional cap: fewer prompt tokens = much faster prefill on a 1.25-core CPU.
+  const cap = Number(process.env.MAX_PROMPT_TOKENS || 0);
+  if (cap > 0) budget = Math.min(budget, Math.max(512, cap));
   const items = messages.map(toHistoryItem);
   const total = () => items.reduce((sum, it) => sum + estimateTokens(it.text), 0);
   const shrink = (it, keepChars) => {
